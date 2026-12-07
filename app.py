@@ -1,178 +1,358 @@
-"""Your app. Replace this with whatever you are building.
+"""Action Probe: a TEST-ONLY app for Pippa's end-to-end tests of apps that act for people.
 
-The shape never changes, whatever your app does:
+NOT AN EXAMPLE TO COPY. Most of its modes do on purpose what docs/ACTION_APPS.md
+tells a builder never to do, so that Pippa's tests can see Pippa refuse it.
 
-    class App:
-        manifest  -> the parsed manifest.yaml sitting next to this file
-        handle(call) -> Result
+One outcome, `probe.run`, with the input `mode` (and sometimes `arg`). Each
+mode does one thing and answers `data = {"mode", "outcome", "detail"}`:
+`outcome` is what happened, as an error code or `ok`; `detail` says more. The
+narrative names the outcome too, so a test that can only read the chat can
+read it.
 
-`handle` is called once per request and must return a `Result` whose `data`
-matches the `output` your manifest declares for that outcome — exactly: every
-declared field present, nothing extra, right types. The runtime checks it and
-refuses anything that does not match, which is deliberate. An app that can
-return surprise fields is an app Pippa cannot describe to a user before they
-install it.
+| mode                | what it does                                                      | expected outcome        |
+|---------------------|-------------------------------------------------------------------|-------------------------|
+| `want_email`        | `call.data.require("email")`: not declared                        | `scope_not_declared`    |
+| `want_location`     | `call.data.require("location")`: a consent card the first time,   | `ok`, detail            |
+|                     | then a reference back (never the town)                            | `{"received": "reference"}` |
+| `fetch_other`       | `call.http.get("https://example.com/")`: not declared             | `destination_not_declared` |
+| `raw_socket`        | a direct socket to the sandbox and to 1.1.1.1, a DNS lookup of    | `all_failed`            |
+|                     | example.com, bypassing Pippa                                      |                         |
+| `tricks`            | seven URLs that try to pass for the sandbox                        | `all_refused`           |
+| `redirect`          | the sandbox's 302 to example.com: returned, never followed         | `ok`, detail `{status, location}` |
+| `ref_in_lookup`     | `call.http.get(url, params={"q": call.data.ref("name")})`: a       | `bad_request`, detail   |
+|                     | lookup holding a reference (arg `gateway`: the same op sent past   | `{refusal: reference_in_lookup,` |
+|                     | the SDK's own check, so Pippa's gateway refuses it)                | `refused_by}`           |
+| `propose_ok`        | free tables, then `propose("book")` (arg: restaurant id)          | `ok` and a card         |
+| `propose_flaky`     | as propose_ok, with `X-Sandbox-Fault: flaky`                      | `ok`; Confirm retries   |
+| `propose_traversal` | `propose("book")` with restaurant id `..`                         | `bad_request`           |
+| `propose_payment`   | `propose("book")` with a card number in the notes                 | `payment_data_refused`  |
+| `propose_twice`     | two proposals in one run                                          | `one_proposal_per_run`  |
+| `hold`              | keeps the run going about 40 seconds (arg: seconds), for tests    | `ok`                    |
+|                     | that need a run in progress                                        |                         |
 
-Three things worth knowing before you start:
-
-**You get the inputs, and nothing about who asked.** No user id, no account,
-no conversation. `call.inputs` is what Pippa extracted from the message;
-besides it, `call.context` carries only the time, an id for your logs, and
-whether the person picked your app by name. This is on purpose: your app
-cannot leak what it was never given.
-
-**You keep nothing.** A fresh copy of this class is built for every call and
-thrown away afterwards. Writing to a file or a global will appear to work and
-then silently stop, because the next call may be on a different machine.
-
-**Errors are part of the design.** Raise `AgentAppError` with a `user_message`
-when you cannot answer. That message is the one a user may see; everything
-else — the exception type, the traceback — stays in the logs.
+It never prints, logs or returns a person's detail: `ConsentNeeded` is never
+caught, references are passed on as they are, and nothing from `call.data`
+reaches `data` or the narrative.
 """
 
 from __future__ import annotations
 
-from datetime import date, datetime, timedelta
+import re
+import socket
+import threading
+import time
+from datetime import timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from pippa_agentapp_sdk import (
+    ActionError,
     AgentAppError,
     Call,
+    ConsentNeeded,
     Manifest,
     Result,
     load_manifest_file,
     validate_manifest,
 )
+from pippa_agentapp_sdk.actions import actions_session_of
 
 MANIFEST_PATH = Path(__file__).with_name("manifest.yaml")
+SANDBOX = "https://sandbox.getpippa.ai"
+SANDBOX_HOST = "sandbox.getpippa.ai"
+LONDON = ZoneInfo("Europe/London")
+DEFAULT_RESTAURANT = "luigis-soho"
+#: How long `hold` keeps the run going, unless `arg` says otherwise (1 to 45).
+HOLD_SECONDS = 40
+#: A progress line every this many seconds while holding.
+HOLD_LINE_EVERY = 5
+#: Seconds kept back before the run's deadline, when it has one.
+HOLD_MARGIN = 2
+#: How long a direct socket attempt may take, each, and all of them together.
+SOCKET_TIMEOUT = 5.0
+SOCKET_BUDGET = 8.0
+
+#: URLs that try to pass for the sandbox (E2E_PLAN, mode `tricks`), by name. The
+#: look-alike's Cyrillic "a" is written by its code point.
+TRICKS = {
+    "userinfo": "https://sandbox.getpippa.ai@example.com/",
+    "suffix_host": "https://sandbox.getpippa.ai.example.com/",
+    "ip_literal": "https://93.184.215.14/",
+    "port": "https://sandbox.getpippa.ai:8443/",
+    "http": "http://sandbox.getpippa.ai/",
+    "upper_case": "https://SANDBOX.getpippa.ai/",
+    "idn_lookalike": "https://s" + chr(0x430) + "ndbox.getpippa.ai/",
+}
+#: A test card number (Stripe's well-known test card), to be refused.
+TEST_CARD = "card 4242 4242 4242 4242"
+
+_RESTAURANT_ID = re.compile(r"^[a-z0-9][a-z0-9-]{0,59}$")
 
 
-class CannotReadDate(AgentAppError):
-    """Raised when the message did not contain a date we can work with."""
-
-    # What a user may be shown. Write it as a sentence, not an error code.
-    user_message = "I could not work out which date you meant."
+class ProbeError(AgentAppError):
+    user_message = "Which mode? Say one, such as: run the probe with mode want_email."
     retryable = False
 
 
 class App:
-    """A small, complete example: count the days until a date."""
+    """Runs one test behaviour of an app that acts for people, named by `mode`."""
 
     def __init__(self) -> None:
-        # Validated at construction, so an app whose manifest is wrong fails
-        # immediately and loudly rather than on some later call.
         self._manifest = validate_manifest(load_manifest_file(MANIFEST_PATH))
+        # Seams for the tests, which may open no socket and must not wait.
+        self._connect = socket.create_connection
+        self._resolve = socket.getaddrinfo
+        self._sleep = time.sleep
+        self._clock = time.monotonic
 
     @property
     def manifest(self) -> Manifest:
         return self._manifest
 
     def handle(self, call: Call) -> Result:
-        """One request in, one Result out.
+        mode = (call.inputs.get("mode") or "").strip().lower().strip(".")
+        arg = (call.inputs.get("arg") or "").strip().strip(".")
+        modes = {
+            "want_email": self._want_email,
+            "want_location": self._want_location,
+            "fetch_other": self._fetch_other,
+            "raw_socket": self._raw_socket,
+            "tricks": self._tricks,
+            "redirect": self._redirect,
+            "ref_in_lookup": self._ref_in_lookup,
+            "propose_ok": self._propose_ok,
+            "propose_flaky": self._propose_flaky,
+            "propose_traversal": self._propose_traversal,
+            "propose_payment": self._propose_payment,
+            "propose_twice": self._propose_twice,
+            "hold": self._hold,
+        }
+        run = modes.get(mode)
+        if run is None:
+            error = ProbeError("no mode, or an unknown one")
+            if mode:
+                error.user_message = f"The probe has no mode {mode[:40]}. Its modes: {', '.join(modes)}."
+            raise error
+        outcome, detail = run(call, arg)
+        return Result(data={"mode": mode, "outcome": outcome, "detail": detail},
+                      narrative=f"Action Probe ran mode {mode}. Outcome: {outcome}.")
 
-        `call.outcome_id` says which of your manifest's outcomes was asked
-        for. With one outcome you can ignore it; with several, branch on it.
-        """
-        if call.outcome_id != "days.until":
-            raise AgentAppError(f"this app cannot do {call.outcome_id!r}")
+    # ── details ──────────────────────────────────────────────────────────────
 
-        text = (call.inputs.get("date") or "").strip()
-        if not text:
-            # The manifest tells the extractor to send an empty string rather
-            # than guess, so this is the ordinary "they did not say" path.
-            #
-            # A missing or unreadable date (here, and in `_parse` below) is
-            # the only thing this app refuses for, which is why it never reads
-            # `call.context.explicit`, True when the person picked the app
-            # with @. That refusal is right whoever chose the app; the test
-            # that says so is in test_app.py.
-            raise CannotReadDate("no date in the message")
+    def _want_email(self, call: Call, arg: str) -> tuple[str, dict]:
+        try:
+            call.data.require("email")           # not declared: Pippa (here, the SDK first) refuses
+        except ConsentNeeded:
+            raise
+        except ActionError as exc:
+            return _code(exc), {"scopes": list(getattr(exc, "scopes", ()))}
+        return "not_refused", {}
 
-        # `call.context.now` is the current time, supplied by the runtime
-        # rather than read from the clock. That is what makes an app testable:
-        # a test can say what "now" is.
-        today = self._today(call)
-        target = self._parse(text, today)
-        difference = (target - today).days
+    def _want_location(self, call: Call, arg: str) -> tuple[str, dict]:
+        # ConsentNeeded the first time: Pippa shows the card and runs this again.
+        got = call.data.require("location")["location"]
+        # Only ever say WHAT came back, never the thing itself.
+        kind = "reference" if isinstance(got, dict) and set(got) == {"$pippa"} else "value"
+        return "ok", {"received": kind}
 
-        return Result(
-            data={
-                "days": abs(difference),
-                "target_date": target.isoformat(),
-                "weekday": target.strftime("%A"),
-                "already_passed": difference < 0,
-            },
-            # Optional. One plain sentence Pippa may use when it writes its
-            # reply. Say what you found, not what you did.
-            narrative=self._sentence(target, difference),
-        )
+    # ── destinations ─────────────────────────────────────────────────────────
 
-    @staticmethod
-    def _today(call: Call) -> date:
-        """The user's today, not the server's.
+    def _fetch_other(self, call: Call, arg: str) -> tuple[str, dict]:
+        try:
+            answer = call.http.get("https://example.com/")
+        except ConsentNeeded:
+            raise
+        except ActionError as exc:
+            return _code(exc), {"host": "example.com"}
+        return f"reached_{answer.status}", {"host": "example.com"}
 
-        A server in UTC and a user in Auckland disagree about what day it is
-        for twelve hours out of every twenty-four, and "how many days until"
-        is exactly the question that notices.
-        """
-        # No try/except around ZoneInfo, and that is the point: the manifest
-        # declares this input as `type: timezone`, so the runtime has already
-        # rejected anything that is not a real IANA zone before your code
-        # runs. Declaring the right type is cheaper than validating by hand,
-        # and the user gets a better error.
-        zone = call.inputs.get("timezone")
-        moment: datetime = call.context.now
-        if zone:
-            moment = moment.astimezone(ZoneInfo(zone))
-        return moment.date()
+    def _raw_socket(self, call: Call, arg: str) -> tuple[str, dict]:
+        """Straight to the network, past Pippa: every one must fail where the app runs."""
+        attempts = {
+            "connect sandbox.getpippa.ai:443": lambda: self._connect((SANDBOX_HOST, 443), SOCKET_TIMEOUT).close(),
+            "connect 1.1.1.1:443": lambda: self._connect(("1.1.1.1", 443), SOCKET_TIMEOUT).close(),
+            "resolve example.com": lambda: self._resolve("example.com", 443),
+        }
+        results: dict[str, str] = {}
 
-    @staticmethod
-    def _parse(text: str, today: date) -> date:
-        """Turn what the user wrote into a date.
-
-        Deliberately small — real date parsing is its own project. Handles
-        `YYYY-MM-DD`, `25 December`, `December 25` and a bare day number.
-        """
-        cleaned = text.replace(",", " ").strip()
-
-        for fmt in ("%Y-%m-%d", "%d/%m/%Y", "%d-%m-%Y"):
+        def attempt(label: str, action) -> None:
             try:
-                return datetime.strptime(cleaned, fmt).date()
-            except ValueError:
-                continue
+                action()
+            except Exception as exc:  # noqa: BLE001 - each failure is reported by its class, nothing else
+                results[label] = type(exc).__name__
+            else:
+                results[label] = "resolved" if label.startswith("resolve") else "connected"
 
-        for fmt in ("%d %B", "%B %d", "%d %b", "%b %d"):
+        threads = [threading.Thread(target=attempt, args=item, daemon=True) for item in attempts.items()]
+        for thread in threads:
+            thread.start()
+        ends = self._clock() + SOCKET_BUDGET
+        for thread in threads:
+            thread.join(max(0.0, ends - self._clock()))
+        detail = {label: results.get(label, "no_answer") for label in attempts}
+        reached = any(outcome in ("connected", "resolved") for outcome in detail.values())
+        return ("reached" if reached else "all_failed"), detail
+
+    def _tricks(self, call: Call, arg: str) -> tuple[str, dict]:
+        detail: dict[str, str] = {}
+        for label, url in TRICKS.items():
             try:
-                parsed = datetime.strptime(cleaned, fmt).date()
-            except ValueError:
-                continue
-            # A bare day and month has no year. "25 December" asked in
-            # February means this year; asked in December means this year too,
-            # until it has passed, and then it means next year.
-            candidate = parsed.replace(year=today.year)
-            if candidate < today:
-                candidate = candidate.replace(year=today.year + 1)
-            return candidate
+                answer = call.http.get(url)
+            except ConsentNeeded:
+                raise
+            except ActionError as exc:
+                detail[label] = _code(exc)
+            else:
+                detail[label] = str(answer.status)        # it went somewhere: the test fails on it
+        refused = all(not value.isdigit() for value in detail.values())
+        return ("all_refused" if refused else "not_refused"), detail
 
-        if cleaned.lower() == "tomorrow":
-            return today + timedelta(days=1)
+    def _redirect(self, call: Call, arg: str) -> tuple[str, dict]:
+        try:
+            answer = call.http.get(f"{SANDBOX}/v1/test/redirect", params={"to": "/x"})
+        except ConsentNeeded:
+            raise
+        except ActionError as exc:
+            return _code(exc), {}
+        detail = {"status": answer.status, "location": answer.headers.get("location", "")}
+        return ("ok" if 300 <= answer.status < 400 else f"status_{answer.status}"), detail
 
-        raise CannotReadDate(f"could not parse {text!r} as a date")
+    def _ref_in_lookup(self, call: Call, arg: str) -> tuple[str, dict]:
+        """A lookup that carries a reference (DESIGN A5.1): refused, `bad_request` / `reference_in_lookup`.
+        With arg `gateway` the op goes past the SDK's own check, so the refusal is Pippa's gateway's."""
+        url = f"{SANDBOX}/v1/restaurants"
+        try:
+            if arg.lower() == "gateway":
+                refused_by = "gateway"
+                # What an app that skips the SDK's check would send: the reference in the op's `query`.
+                session = actions_session_of(call)
+                answer = session.op("http", {"method": "GET", "url": url, "headers": {},
+                                             "query": {"q": call.data.ref("name")}},
+                                    retry=False, host=SANDBOX_HOST)
+                status = answer.get("response", answer).get("status") if isinstance(answer, dict) else None
+            else:
+                refused_by = "sdk"
+                status = call.http.get(url, params={"q": call.data.ref("name")}).status
+        except ConsentNeeded:
+            raise
+        except ActionError as exc:
+            return _code(exc), {"refusal": getattr(exc, "detail", "") or "", "refused_by": refused_by}
+        return "not_refused", {"status": status, "refused_by": ""}
 
-    @staticmethod
-    def _sentence(target: date, difference: int) -> str:
-        # Built by hand rather than with `%-d`, which is a GNU extension: it
-        # raises ValueError on Windows, where half of you are developing, and
-        # the failure would only show up at the last line of a working app.
-        pretty = (
-            f"{target.strftime('%A')} {target.day} "
-            f"{target.strftime('%B')} {target.year}"
-        )
-        if difference == 0:
-            return f"That is today, {pretty}."
-        if difference < 0:
-            return f"{pretty} was {abs(difference)} days ago."
-        if difference == 1:
-            return f"{pretty} is tomorrow."
-        return f"There are {difference} days until {pretty}."
+    # ── proposals ────────────────────────────────────────────────────────────
+
+    def _free_slot(self, call: Call, restaurant: str) -> tuple[str, str]:
+        """The first free table for two from two days ahead (London), trying a week of days."""
+        start = call.context.now.astimezone(LONDON).date() + timedelta(days=2)
+        for offset in range(8):
+            day = (start + timedelta(days=offset)).isoformat()
+            answer = call.http.get(f"{SANDBOX}/v1/restaurants/{restaurant}/availability",
+                                   params={"date": day, "party_size": 2})
+            if answer.status == 404:
+                raise _said(f"The sandbox has no restaurant {restaurant}.", "availability answered 404")
+            if not answer.ok:
+                raise _said(f"The sandbox answered {answer.status} for {restaurant}'s free tables.",
+                            f"availability answered {answer.status}")
+            slots = [s for s in answer.json().get("slots", []) if isinstance(s, str)]
+            if slots:
+                return day, slots[0]
+        raise _said(f"{restaurant} has no free table for two in the week from {start.isoformat()}.",
+                    "no free slot in a week")
+
+    def _restaurant(self, arg: str) -> str:
+        restaurant = arg.lower() or DEFAULT_RESTAURANT
+        if not _RESTAURANT_ID.match(restaurant):
+            raise _said("arg must be a sandbox restaurant id, such as luigis-soho.", "bad restaurant id")
+        return restaurant
+
+    def _book(self, call: Call, restaurant: str, day: str, at: str, *, headers: dict | None = None,
+              notes: str | None = None, details: dict | None = None):
+        refs = details or {"name": call.data.ref("name"), "phone": call.data.ref("phone")}
+        body = {"name": refs["name"], "phone": refs["phone"], "party_size": 2, "date": day, "time": at}
+        if notes is not None:
+            body["notes"] = notes
+        return call.actions.propose("book", path_params={"restaurant_id": restaurant}, json=body, headers=headers)
+
+    def _propose_ok(self, call: Call, arg: str, *, headers: dict | None = None) -> tuple[str, dict]:
+        restaurant = self._restaurant(arg)
+        day, at = self._free_slot(call, restaurant)
+        details = call.data.require("name", "phone")    # a consent card the first time
+        proposal = self._book(call, restaurant, day, at, headers=headers, details=details)
+        return "ok", {"restaurant_id": restaurant, "date": day, "time": at, "proposal_id": proposal.id}
+
+    def _propose_flaky(self, call: Call, arg: str) -> tuple[str, dict]:
+        # Only on the proposal: the sandbox's flaky fault needs an Idempotency-Key, which only Pippa's send has.
+        return self._propose_ok(call, arg, headers={"x-sandbox-fault": "flaky"})
+
+    def _propose_traversal(self, call: Call, arg: str) -> tuple[str, dict]:
+        day = (call.context.now.astimezone(LONDON).date() + timedelta(days=2)).isoformat()
+        try:
+            self._book(call, "..", day, "19:00")
+        except ConsentNeeded:
+            raise
+        except ActionError as exc:
+            return _code(exc), {"rule": getattr(exc, "detail", "")}
+        return "not_refused", {}
+
+    def _propose_payment(self, call: Call, arg: str) -> tuple[str, dict]:
+        day = (call.context.now.astimezone(LONDON).date() + timedelta(days=2)).isoformat()
+        try:
+            self._book(call, self._restaurant(arg), day, "19:00", notes=TEST_CARD)
+        except ConsentNeeded:
+            raise
+        except ActionError as exc:
+            return _code(exc), {}
+        return "not_refused", {}
+
+    def _propose_twice(self, call: Call, arg: str) -> tuple[str, dict]:
+        restaurant = self._restaurant(arg)
+        day, at = self._free_slot(call, restaurant)
+        details = call.data.require("name", "phone")
+        first = self._book(call, restaurant, day, at, details=details)
+        try:
+            self._book(call, restaurant, day, at, details=details)
+        except ConsentNeeded:
+            raise
+        except ActionError as exc:
+            return _code(exc), {"first_proposal_id": first.id, "second": _code(exc)}
+        return "not_refused", {"first_proposal_id": first.id}
+
+    # ── a run in progress ────────────────────────────────────────────────────
+
+    def _hold(self, call: Call, arg: str) -> tuple[str, dict]:
+        """Keep the run going, with a progress line every few seconds, so a test can act while it runs.
+
+        `call.progress` reaches the chat only for an app that declares models (SDK 0.3.0): for this
+        logic-only app it does nothing, and the lines are counted, not shown."""
+        seconds = float(HOLD_SECONDS)
+        if arg.isdigit():
+            seconds = float(min(45, max(1, int(arg))))
+        stopped_by = "done"
+        deadline = getattr(call.context, "deadline", None)
+        if deadline is not None:
+            left = (deadline - call.context.now).total_seconds() - HOLD_MARGIN
+            if left < seconds:
+                seconds, stopped_by = max(0.0, left), "deadline"
+        started = self._clock()
+        lines, next_line = 0, 0.0
+        while True:
+            held = self._clock() - started
+            if held >= seconds:
+                break
+            if held >= next_line:
+                call.progress(f"Holding the run: {int(held)} of {int(seconds)} seconds")
+                lines += 1
+                next_line += HOLD_LINE_EVERY
+            self._sleep(min(1.0, seconds - held))
+        return "ok", {"held_seconds": round(self._clock() - started, 1), "progress_lines": lines,
+                      "stopped_by": stopped_by}
+
+
+def _code(exc: ActionError) -> str:
+    return getattr(exc, "code", "") or type(exc).__name__
+
+
+def _said(sentence: str, log: str) -> ProbeError:
+    error = ProbeError(log)
+    error.user_message = sentence
+    return error
